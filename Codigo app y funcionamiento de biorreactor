@@ -1,0 +1,428 @@
+el siguiente codigo de arduino es el codigo utilizado para hacer funcionar el minibiorreactor, para poderlo hacer 
+funcionar se deben instalar 3 librerias en Arduino, las cuales son
+
+- DallasTemperature by Miles Burton para controlar el sensor de temperatura 
+
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <U8x8lib.h>
+#include <esp_timer.h>
+#include <math.h>
+
+// PCB V5
+constexpr int PIN_TEMP = 4;
+constexpr int PIN_PH = 5;
+constexpr int PIN_HALL = 6;
+constexpr int PIN_SCL = 8;
+constexpr int PIN_SDA = 9;
+constexpr int PINES_MOTOR[] = {15, 16, 17, 18};
+
+// Cambia a 2 si tu pantalla utiliza SSD1306.
+#define MODELO_OLED 1
+#if MODELO_OLED == 1
+U8X8_SH1106_128X64_NONAME_HW_I2C oled(U8X8_PIN_NONE, PIN_SCL, PIN_SDA);
+#else
+U8X8_SSD1306_128X64_NONAME_HW_I2C oled(U8X8_PIN_NONE, PIN_SCL, PIN_SDA);
+#endif
+
+
+constexpr bool HABILITAR_MOTOR = true;
+
+constexpr char RED[] = "Minibiorreactor";
+constexpr char CLAVE[] = "minibiorreactor67kisazo";  
+constexpr int VELOCIDAD_INICIAL = 150;
+constexpr int VELOCIDAD_MINIMA = 100;
+constexpr int VELOCIDAD_MAXIMA = 350;
+constexpr int CAMBIO_VELOCIDAD = 25;
+constexpr uint32_t CONTROL_MS = 8000;
+
+// Completar con los milivoltios medidos con los tampones.
+constexpr float MV_PH7 = 1500.0f;
+constexpr float MV_PH4 = 2032.44f;
+constexpr uint32_t PULSOS_POR_VUELTA = 1;
+constexpr uint32_t MAX_PERIODO_HALL_US = 60000000;
+
+OneWire oneWire(PIN_TEMP);
+DallasTemperature ds18b20(&oneWire);
+WebServer servidor(80);
+esp_timer_handle_t relojMotor = nullptr;
+bool relojActivo = false;
+
+portMUX_TYPE motorMux = portMUX_INITIALIZER_UNLOCKED;
+int objetivo = 0;
+uint32_t ultimoControlMs = 0;
+
+portMUX_TYPE hallMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool primerPulso = false;
+volatile uint32_t ultimoPulsoUs = 0;
+volatile uint32_t periodoHallUs = 0;
+
+float temperatura = NAN;
+float ph = NAN;
+float rpm = NAN;
+float phMv = NAN;
+uint32_t ultimaLecturaMs = 0;
+
+const char PAGINA[] PROGMEM = R"HTML(
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minibiorreactor V5</title>
+<style>
+body{max-width:700px;margin:32px auto;padding:0 16px;
+  font:16px system-ui;background:#101b20;color:#edf7f5}
+section{padding:16px;margin:12px 0;border:1px solid #406069;
+  border-radius:12px;background:#19292e}
+h1,h2{margin-top:0}
+output{color:#80e6cb;font-weight:bold}
+button{padding:10px 14px;margin:4px;font:inherit;border:0;
+  border-radius:8px;background:#80e6cb;color:#123127;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+#detener{background:#ffb9a9;color:#401813}
+</style>
+</head>
+<body>
+<h1>Minibiorreactor Increible</h1>
+<section aria-label="Mediciones">
+  <p>Temperatura <output id="temp">—</output></p>
+  <p>pH <output id="ph">—</output></p>
+  <p>Agitación medida <output id="rpm">—</output></p>
+</section>
+<section aria-label="Control de agitación">
+  <h2>Agitación</h2>
+  <p id="ajuste">Conectando con el ESP32-S3…</p>
+  <button id="iniciar" disabled>Iniciar</button>
+  <button id="bajar" disabled>Desacelerar</button>
+  <button id="subir" disabled>Acelerar</button>
+  <button id="detener" disabled>Detener</button>
+  <p id="estado" role="status"></p>
+</section>
+<script>
+const el = id => document.getElementById(id);
+const acciones = ["iniciar", "bajar", "subir", "detener"];
+let datos = null, ocupado = false, mantener = false;
+
+function numero(valor, decimales, unidad = "") {
+  return valor == null ? "—" : valor.toFixed(decimales).replace(".", ",") + unidad;
+}
+
+function mostrar() {
+  el("temp").textContent = numero(datos?.temp, 1, " °C");
+  el("ph").textContent = numero(datos?.ph, 2);
+  el("rpm").textContent = numero(datos?.rpm, 1, " RPM");
+  const ajuste = datos?.objetivo ?? 0;
+  el("ajuste").textContent = !datos ? "Sin comunicación" : ajuste
+    ? ajuste + " semipasos/s de ajuste" : "Motor detenido";
+  el("iniciar").disabled = ocupado || !datos?.habilitado || ajuste !== 0;
+  el("bajar").disabled = ocupado || !datos || ajuste <= datos.minimo;
+  el("subir").disabled = ocupado || !ajuste || ajuste >= datos.maximo;
+  el("detener").disabled = ocupado || !ajuste;
+}
+
+async function ordenar(accion) {
+  const r = await fetch("/motor?accion=" + accion, {
+    method: "POST",
+    headers: {"X-Mini-Control": "1"},
+    signal: AbortSignal.timeout(2000)
+  });
+  if (!r.ok) throw new Error(await r.text());
+}
+
+async function leer() {
+  const r = await fetch("/datos", {
+    cache: "no-store", signal: AbortSignal.timeout(2000)
+  });
+  if (!r.ok) throw new Error("No se pudieron leer los sensores.");
+  datos = await r.json();
+  if (!datos.objetivo) mantener = false;
+
+  const avisos = [];
+  if (!datos.habilitado) avisos.push("Motor bloqueado en el firmware.");
+  if (datos.ph === null) {
+    avisos.push("pH sin lectura válida. Entrada: " + numero(datos.mv, 0, " mV."));
+  }
+  if (datos.objetivo && datos.rpm === null) {
+    avisos.push("Esperando dos pulsos del sensor Hall.");
+  }
+  el("estado").textContent = avisos.join(" ");
+}
+
+for (const accion of acciones) {
+  el(accion).addEventListener("click", async () => {
+    if (ocupado) return;
+    ocupado = true;
+    if (accion === "detener") mantener = false;
+    mostrar();
+    try {
+      await ordenar(accion);
+      if (accion === "iniciar") mantener = true;
+      await leer();
+    } catch (e) {
+      mantener = false;
+      el("estado").textContent = e.message;
+    } finally {
+      ocupado = false;
+      mostrar();
+    }
+  });
+}
+
+async function actualizar() {
+  if (!ocupado) {
+    ocupado = true;
+    try {
+      if (mantener) await ordenar("mantener");
+      await leer();
+    } catch {
+      datos = null;
+      mantener = false;
+      el("estado").textContent = "Revisa la conexión al Wi-Fi del minibiorreactor.";
+    } finally {
+      ocupado = false;
+      mostrar();
+    }
+  }
+  setTimeout(actualizar, 1000);
+}
+actualizar();
+</script>
+</body>
+</html>
+)HTML";
+
+// Se ejecuta mediante un temporizador independiente del servidor web.
+void pasoMotor(void*) {
+  static unsigned fase = 0;
+  static int acumulador = 0;
+  static bool energizado = false;
+  constexpr uint8_t secuencia[] = {1, 3, 2, 6, 4, 12, 8, 9};
+
+  const uint32_t ahora = millis();
+  portENTER_CRITICAL(&motorMux);
+  if (objetivo && ahora - ultimoControlMs >= CONTROL_MS) objetivo = 0;
+  const int velocidad = objetivo;
+  portEXIT_CRITICAL(&motorMux);
+
+  if (!velocidad) {
+    if (energizado) {
+      for (int pin : PINES_MOTOR) digitalWrite(pin, LOW);
+      energizado = false;
+    }
+    acumulador = 0;
+    return;
+  }
+
+  acumulador += velocidad;
+  if (acumulador < 1000) return;
+
+  acumulador -= 1000;
+  const uint8_t patron = secuencia[fase];
+  for (unsigned i = 0; i < 4; ++i) {
+    digitalWrite(PINES_MOTOR[i], (patron & (1u << i)) ? HIGH : LOW);
+  }
+  fase = (fase + 1) % 8;
+  energizado = true;
+}
+
+void ARDUINO_ISR_ATTR pulsoHall() {
+  const uint32_t ahora = micros();
+  portENTER_CRITICAL_ISR(&hallMux);
+  const uint32_t intervalo = ahora - ultimoPulsoUs;
+  if (!primerPulso || intervalo >= 2000) {
+    periodoHallUs = primerPulso && intervalo < MAX_PERIODO_HALL_US
+        ? intervalo : 0;
+    ultimoPulsoUs = ahora;
+    primerPulso = true;
+  }
+  portEXIT_CRITICAL_ISR(&hallMux);
+}
+
+float leerRPM() {
+  portENTER_CRITICAL(&hallMux);
+  if (primerPulso && micros() - ultimoPulsoUs >= MAX_PERIODO_HALL_US) {
+    primerPulso = false;
+    periodoHallUs = 0;
+  }
+  const uint32_t periodo = periodoHallUs;
+  portEXIT_CRITICAL(&hallMux);
+  return periodo ? 60000000.0f / periodo / PULSOS_POR_VUELTA : NAN;
+}
+
+void filaOLED(uint8_t fila, const char* etiqueta, float valor,
+              unsigned decimales, const char* unidad) {
+  char texto[17];
+  if (isfinite(valor)) {
+    snprintf(texto, sizeof(texto), "%s %.*f%s", etiqueta,
+             static_cast<int>(decimales), valor, unidad);
+  } else {
+    snprintf(texto, sizeof(texto), "%s --", etiqueta);
+  }
+
+  size_t largo = strlen(texto);
+  for (size_t i = 0; i < largo; ++i) {
+    if (texto[i] == '.') texto[i] = ',';
+  }
+  while (largo < 16) texto[largo++] = ' ';
+  texto[16] = '\0';
+  oled.drawString(0, fila, texto);
+}
+
+void leerSensores() {
+  const float temp = ds18b20.getTempCByIndex(0);
+  ds18b20.requestTemperatures();
+  temperatura = isfinite(temp) && temp >= -55 && temp <= 125 ? temp : NAN;
+
+  uint32_t suma = 0;
+  for (int i = 0; i < 12; ++i) suma += analogReadMilliVolts(PIN_PH);
+  phMv = suma / 12.0f;
+
+  ph = NAN;
+  if (isfinite(MV_PH7) && isfinite(MV_PH4) && fabsf(MV_PH4 - MV_PH7) >= 1) {
+    const float lectura = 7.0f - 3.0f * (phMv - MV_PH7) / (MV_PH4 - MV_PH7);
+    if (lectura >= 0 && lectura <= 14) ph = lectura;
+  }
+
+  rpm = leerRPM();
+  filaOLED(2, "Temp:", temperatura, 1, " C");
+  filaOLED(4, "pH:", ph, 2, "");
+  filaOLED(6, "RPM:", rpm, 1, "");
+
+  Serial.printf("Temp %.1f C | pH %.2f | pH ADC %.1f mV | RPM %.1f\n",
+                temperatura, ph, phMv, rpm);
+}
+
+String numeroJson(float valor) {
+  return isfinite(valor) ? String(valor, 2) : String("null");
+}
+
+void enviarDatos() {
+  portENTER_CRITICAL(&motorMux);
+  const int ajuste = objetivo;
+  portEXIT_CRITICAL(&motorMux);
+
+  String json = "{\"temp\":";
+  json += numeroJson(temperatura);
+  json += ",\"ph\":";
+  json += numeroJson(ph);
+  json += ",\"rpm\":";
+  json += numeroJson(rpm);
+  json += ",\"mv\":";
+  json += numeroJson(phMv);
+  json += ",\"objetivo\":";
+  json += ajuste;
+  json += ",\"minimo\":";
+  json += VELOCIDAD_MINIMA;
+  json += ",\"maximo\":";
+  json += VELOCIDAD_MAXIMA;
+  json += ",\"habilitado\":";
+  json += (HABILITAR_MOTOR && relojActivo) ? "true}" : "false}";
+
+  servidor.sendHeader("Cache-Control", "no-store");
+  servidor.send(200, "application/json", json);
+}
+
+void controlarMotor() {
+  if (servidor.header("X-Mini-Control") != "1") {
+    servidor.send(403, "text/plain", "Solicitud inválida.");
+    return;
+  }
+
+  const String accion = servidor.arg("accion");
+  if (accion != "detener" && (!HABILITAR_MOTOR || !relojActivo)) {
+    servidor.send(409, "text/plain", "El motor está bloqueado.");
+    return;
+  }
+
+  bool aceptada = true;
+  const uint32_t ahora = millis();
+  portENTER_CRITICAL(&motorMux);
+  if (objetivo && ahora - ultimoControlMs >= CONTROL_MS) objetivo = 0;
+
+  if (accion == "detener") {
+    objetivo = 0;
+  } else if (accion == "iniciar" && objetivo == 0) {
+    objetivo = VELOCIDAD_INICIAL;
+  } else if (accion == "subir" && objetivo) {
+    objetivo = min(VELOCIDAD_MAXIMA, objetivo + CAMBIO_VELOCIDAD);
+  } else if (accion == "bajar" && objetivo) {
+    objetivo = max(VELOCIDAD_MINIMA, objetivo - CAMBIO_VELOCIDAD);
+  } else if (accion != "mantener" || objetivo == 0) {
+    aceptada = false;
+  }
+
+  if (aceptada && objetivo) ultimoControlMs = ahora;
+  portEXIT_CRITICAL(&motorMux);
+
+  if (aceptada) servidor.send(204);
+  else servidor.send(409, "text/plain", "El motor está detenido o la orden no aplica.");
+}
+
+void setup() {
+  for (int pin : PINES_MOTOR) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
+  }
+
+  Serial.begin(115200);
+  pinMode(PIN_HALL, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(PIN_HALL), pulsoHall, FALLING);
+  analogSetPinAttenuation(PIN_PH, ADC_11db);
+
+  ds18b20.begin();
+  ds18b20.setResolution(11);
+  ds18b20.setWaitForConversion(false);
+  ds18b20.requestTemperatures();
+
+  oled.begin();
+  oled.setFont(u8x8_font_chroma48medium8_r);
+  oled.drawString(0, 0, "Minibiorreactor");
+  filaOLED(2, "Temp:", NAN, 1, " C");
+  filaOLED(4, "pH:", NAN, 2, "");
+  filaOLED(6, "RPM:", NAN, 1, "");
+
+  if (HABILITAR_MOTOR) {
+    esp_timer_create_args_t config = {};
+    config.callback = pasoMotor;
+    config.name = "motor";
+    config.skip_unhandled_events = true;
+    if (esp_timer_create(&config, &relojMotor) == ESP_OK) {
+      relojActivo = esp_timer_start_periodic(relojMotor, 1000) == ESP_OK;
+    }
+    if (!relojActivo) Serial.println("Error de temporizador. Motor bloqueado.");
+  }
+
+  WiFi.mode(WIFI_AP);
+  if (WiFi.softAP(RED, CLAVE, 1, false, 1)) {
+    const char* cabeceras[] = {"X-Mini-Control"};
+    servidor.collectHeaders(cabeceras, 1);
+    servidor.on("/", HTTP_GET, []() {
+      servidor.send_P(200, "text/html; charset=utf-8", PAGINA);
+    });
+    servidor.on("/datos", HTTP_GET, enviarDatos);
+    servidor.on("/motor", HTTP_POST, controlarMotor);
+    servidor.begin();
+    Serial.print("Panel: http://");
+    Serial.println(WiFi.softAPIP());
+  } else {
+    Serial.println("No se pudo iniciar el Wi-Fi.");
+  }
+
+  ultimaLecturaMs = millis();
+}
+
+void loop() {
+  servidor.handleClient();
+
+  const uint32_t ahora = millis();
+  if (ahora - ultimaLecturaMs >= 1000) {
+    ultimaLecturaMs = ahora;
+    leerSensores();
+  }
+  delay(1);
+}
