@@ -20,10 +20,11 @@ conectado a la red del equipo.
 
 ## Estado del prototipo
 
-
-| Temperatura | Se observó una lectura en °C que se actualizaba en tiempo real en el panel. 
-| pH | Se observó la lectura en tiempo real. El valor se estima con los parámetros iniciales del módulo de calibración
-| Control de agitación | El panel recibe las órdenes y se observaron señales en las cuatro entradas del ULN2003. El giro del motor y la medición de RPM quedaron pendientes de verificar en la última prueba. 
+| Función | Estado |
+| --- | --- |
+| Temperatura | Se observó una lectura en °C que se actualizaba en tiempo real en el panel. |
+| pH | Se observó la lectura en tiempo real. El valor se estima con los parámetros iniciales del módulo. Queda pendiente calibrar la sonda con soluciones tampón. |
+| Control de agitación | El panel recibió las órdenes y se observaron señales en las cuatro entradas del ULN2003. El giro del motor y la medición de RPM quedaron pendientes de verificar en la última prueba. |
 
 ## Arquitectura
 
@@ -62,6 +63,5 @@ conectado a la red del equipo.
 
 | Requerimiento | Procedimiento y referencia | Criterio de aceptación | Resultado |
 | --- | --- | --- | --- |
-| Mostrar la temperatura en tiempo real | En la demostración, abrir el panel con el DS18B20 conectado, cambiar la condición térmica de la sonda y observar la lectura, El panel muestra un valor válido en °C y responde al cambio durante la prueba. 
-
-| Adquirir la señal de pH y mostrar el valor calculado |  En una prueba con agua desionizada se registraron 1527 mV. Con los parámetros iniciales del firmware, esa entrada corresponde a un pH estimado de 6,85. El ESP32 adquiere la señal y el panel muestra un valor de pH calculado. Se observó el pH en el panel.
+| Mostrar la temperatura en tiempo real | En la demostración, abrir el panel con el DS18B20 conectado, cambiar la condición térmica de la sonda y observar la lectura. | El panel muestra un valor válido en °C y responde al cambio durante la prueba. La prueba es funcional. | Lectura en tiempo real observada previamente. Registrar el resultado del cambio de temperatura durante la demostración. |
+| Adquirir la señal de pH y mostrar el valor calculado | Usar la foto o el video de la prueba previa. En una prueba con agua desionizada se registraron 1527 mV. Con los parámetros iniciales del firmware, esa entrada corresponde a un pH estimado de 6,85. | El ESP32 adquiere la señal y el panel muestra un valor de pH calculado. | Se observó el pH en el panel. Queda pendiente comprobar la exactitud con soluciones tampón. |
